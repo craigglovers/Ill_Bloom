@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+ill_bloom_evm_gpu.py — SOTA RTX Multi-Worker GPU EVM Pipeline (Lock-Free Edition)
+================================================================================
+Features:
+  1. Isolated Worker Potfiles & Outfiles: Eliminates multi-process file locking
+     deadlocks by giving each concurrent GPU worker its own sandboxed temporary files.
+  2. Deadlock-Free Pipe Isolation: Redirects subprocess streams to DEVNULL.
+  3. Atomic Post-Execution Merge: Combines all worker findings seamlessly upon completion.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import bz2
+import csv
+import gzip
+import hashlib
+import json
+import lzma
+import mmap
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from multiprocessing import Pool
+from pathlib import Path
+from typing import Dict, List, Optional, Set, TextIO, Tuple
+
+EVM_INLINE_EXTRACT_RE = re.compile(r"0x([0-9a-fA-F]{40})(?![0-9a-fA-F])")
+
+
+class MmapBloomFilter:
+    def __init__(self, size_mb: int = 256, num_hashes: int = 6) -> None:
+        self.size_bytes = max(1, size_mb) * 1024 * 1024
+        self.num_bits = self.size_bytes * 8
+        self.num_hashes = num_hashes
+        self._buf = mmap.mmap(-1, self.size_bytes)
+
+    def check_and_add(self, item_str: str) -> bool:
+        digest = hashlib.blake2b(item_str.encode("ascii"), digest_size=16).digest()
+        h1, h2 = struct.unpack("<QQ", digest)
+        num_bits = self.num_bits
+        buf = self._buf
+        already_present = True
+        for i in range(self.num_hashes):
+            bit_idx = (h1 + i * h2) % num_bits
+            byte_idx = bit_idx >> 3
+            mask = 1 << (bit_idx & 7)
+            current = buf[byte_idx]
+            if not (current & mask):
+                already_present = False
+                buf[byte_idx] = current | mask
+        return already_present
+
+    def close(self) -> None:
+        self._buf.close()
+
+
+def open_text_stream(path: Path) -> TextIO:
+    if str(path) == "-":
+        return sys.stdin
+    suffix = path.suffix.lower()
+    if suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    if suffix == ".bz2":
+        return bz2.open(path, "rt", encoding="utf-8", errors="replace")
+    if suffix in (".xz", ".lzma"):
+        return lzma.open(path, "rt", encoding="utf-8", errors="replace")
+    return open(path, "rt", encoding="utf-8", errors="replace")
+
+
+def normalize_evm_address(raw: str, allow_bare_hex: bool = False, extract_dirty: bool = True) -> Optional[str]:
+    s = raw.strip()
+    if not s:
+        return None
+    n = len(s)
+    if n == 42 and s[0] == "0" and (s[1] == "x" or s[1] == "X"):
+        body = s[2:]
+        try:
+            bytes.fromhex(body)
+            return "0x" + body.lower()
+        except ValueError:
+            pass
+    if allow_bare_hex and n == 40:
+        try:
+            bytes.fromhex(s)
+            return "0x" + s.lower()
+        except ValueError:
+            pass
+    if extract_dirty:
+        m = EVM_INLINE_EXTRACT_RE.search(s)
+        if m:
+            return "0x" + m.group(1).lower()
+    return None
+
+
+def load_evm_spec(spec_path: Path) -> Tuple[int, str, List[str]]:
+    with open(spec_path, "rt", encoding="utf-8") as fh:
+        data = json.load(fh)
+    schema = data.get("schemaVersion")
+    if schema != "ill-bloom.address-lookup.v1":
+        raise ValueError(f"Unsupported schemaVersion: {schema!r}")
+    kdf = data.get("kdf", {})
+    iterations = int(kdf["iterations"])
+    salt = str(kdf["salt"])
+    entries = data.get("entries", [])
+    clean_entries = [str(d).strip().lower() for d in entries]
+    return iterations, salt, clean_entries
+
+
+def encode_hashcat_10900_line(iterations: int, salt: str, digest_hex: str) -> str:
+    salt_b64 = base64.b64encode(salt.encode("utf-8")).decode("ascii")
+    digest_b64 = base64.b64encode(bytes.fromhex(digest_hex)).decode("ascii")
+    return f"sha256:{iterations}:{salt_b64}:{digest_b64}"
+
+
+def stream_normalized_addresses(
+    inputs: List[Path],
+    out_stream: TextIO,
+    allow_bare_hex: bool = False,
+    extract_dirty: bool = True,
+    dedup_mode: str = "bloom",
+    bloom_mb: int = 256,
+) -> Tuple[int, int, int, int]:
+    bloom = MmapBloomFilter(size_mb=bloom_mb, num_hashes=6) if dedup_mode == "bloom" else None
+    total, emitted, skipped, duplicates = 0, 0, 0, 0
+    t_start = time.perf_counter()
+    try:
+        for src in inputs:
+            with open_text_stream(src) as fh:
+                for line in fh:
+                    total += 1
+                    norm = normalize_evm_address(line, allow_bare_hex=allow_bare_hex, extract_dirty=extract_dirty)
+                    if norm is None:
+                        skipped += 1
+                    else:
+                        if bloom is not None and bloom.check_and_add(norm):
+                            duplicates += 1
+                        else:
+                            out_stream.write(norm + "\n")
+                            emitted += 1
+                    if total % 1_000_000 == 0:
+                        elapsed = max(0.001, time.perf_counter() - t_start)
+                        print(f"  [STREAM] read={total:,} | emitted={emitted:,} ({total/elapsed:,.0f} lines/s)", file=sys.stderr, flush=True)
+    finally:
+        if bloom is not None:
+            bloom.close()
+    out_stream.flush()
+    return total, emitted, skipped, duplicates
+
+
+def _run_lockfree_gpu_worker_task(args_tuple) -> Tuple[int, Path, Path]:
+    """Lock-free worker task using isolated temporary potfiles and outfiles."""
+    target_file, wordlist_file, worker_idx, hashcat_bin, workload, device_id = args_tuple
+    
+    worker_pot = Path(f"_rtx_worker_{worker_idx}.potfile")
+    worker_out = Path(f"_rtx_worker_{worker_idx}.out")
+
+    cmd = [
+        hashcat_bin,
+        "-m", "10900",
+        "-a", "0",
+        "-w", str(workload),
+        "-d", str(device_id),
+        "--potfile-path", str(worker_pot),
+        "--outfile", str(worker_out),
+        "--outfile-format", "1,2",
+        "--quiet",
+        str(target_file),
+        str(wordlist_file),
+    ]
+    
+    # Run with DEVNULL redirection to prevent pipe buffer deadlocks
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return worker_idx, worker_pot, worker_out
+
+
+def run_rtx_multi_worker_pipeline(args: argparse.Namespace) -> int:
+    hashcat_bin = shutil.which(args.hashcat_bin)
+    if not hashcat_bin:
+        print(f"[ERROR] '{args.hashcat_bin}' not found in PATH.", file=sys.stderr)
+        return 2
+
+    spec_path = Path(args.targets)
+    iterations, salt, entries = load_evm_spec(spec_path)
+    print(f"[INFO] Loaded {len(entries):,} targets from {spec_path} (iters={iterations:,}, salt={salt!r})")
+
+    target_dir = Path("_rtx_targets")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    
+    clean_wordlist = Path(args.clean_wordlist)
+    input_paths = [Path(p) for p in args.inputs]
+
+    if not (args.reuse_wordlist and clean_wordlist.exists() and clean_wordlist.stat().st_size > 0):
+        print(f"[INFO] Normalizing candidates -> {clean_wordlist}")
+        with open(clean_wordlist, "wt", encoding="utf-8", newline="\n") as wl_fh:
+            total, emitted, skipped, dups = stream_normalized_addresses(
+                input_paths, wl_fh, allow_bare_hex=args.allow_bare_hex, dedup_mode=args.dedup_mode, bloom_mb=args.bloom_mb
+            )
+        print(f"[INFO] Normalized {emitted:,} unique addresses (read {total:,})")
+    else:
+        print(f"[INFO] Reusing existing normalized wordlist: {clean_wordlist}")
+
+    target_tasks = []
+    for idx, d in enumerate(entries):
+        t_file = target_dir / f"target_{idx}.hc"
+        if not t_file.exists():
+            line = encode_hashcat_10900_line(iterations, salt, d)
+            t_file.write_text(line + "\n", encoding="utf-8")
+        
+        # Assign worker index modulo gpu_workers to reuse sandboxed worker slots
+        worker_idx = idx % args.gpu_workers
+        target_tasks.append((
+            t_file,
+            clean_wordlist,
+            worker_idx,
+            hashcat_bin,
+            args.workload,
+            args.backend_devices or "1"
+        ))
+
+    gpu_workers = args.gpu_workers
+    print(f"[INFO] Launching RTX 5070 Lock-Free Multi-Worker Pool ({gpu_workers} workers on device {args.backend_devices or '1'})...")
+
+    t0 = time.perf_counter()
+    completed = 0
+
+    # Track unique worker temp files generated during execution
+    used_worker_indices = set()
+
+    with Pool(processes=gpu_workers) as pool:
+        for worker_idx, w_pot, w_out in pool.imap_unordered(_run_lockfree_gpu_worker_task, target_tasks):
+            completed += 1
+            used_worker_indices.add(worker_idx)
+            print(f"  [RTX GPU] Progress: {completed}/{len(entries)} targets processed...", end="\r", flush=True)
+
+    print(f"\n[INFO] GPU execution finished in {time.perf_counter() - t0:.2f}s. Merging results...")
+
+    # Atomic merge of worker outfiles into master hc_outfile and potfile
+    hc_outfile = Path(args.hc_outfile)
+    hc_potfile = Path(args.potfile)
+    hc_outfile.parent.mkdir(parents=True, exist_ok=True)
+
+    master_hits = set()
+    if hc_outfile.exists():
+        master_hits.update(hc_outfile.read_text(encoding="utf-8", errors="replace").splitlines())
+
+    for widx in used_worker_indices:
+        w_out = Path(f"_rtx_worker_{widx}.out")
+        w_pot = Path(f"_rtx_worker_{widx}.potfile")
+        
+        if w_out.exists():
+            for line in w_out.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip():
+                    master_hits.add(line.strip())
+            w_out.unlink(missing_ok=True)
+            
+        # Merge potfile entries into master potfile
+        if w_pot.exists():
+            with open(hc_potfile, "at", encoding="utf-8") as mp:
+                mp.write(w_pot.read_text(encoding="utf-8", errors="replace"))
+            w_pot.unlink(missing_ok=True)
+
+    hc_outfile.write_text("\n".join(sorted(master_hits)) + ("\n" if master_hits else ""), encoding="utf-8")
+    print(f"[INFO] Successfully merged {len(master_hits)} total hit(s) -> {hc_outfile}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="SOTA RTX Multi-Worker GPU EVM Pipeline")
+    sub = p.add_subparsers(dest="command", required=True)
+    
+    run = sub.add_parser("run", help="Run RTX 5070 multi-worker GPU pipeline")
+    run.add_argument("inputs", nargs="+", help="Candidate wallet files")
+    run.add_argument("--targets", default="evm.json", help="Path to evm.json")
+    run.add_argument("--clean-wordlist", default="wallets_normalized.txt", help="Normalized wordlist path")
+    run.add_argument("--reuse-wordlist", action="store_true", help="Reuse existing wordlist")
+    run.add_argument("--hc-outfile", default="hashcat_hits.txt", help="Raw outfile")
+    run.add_argument("--potfile", default="ill_bloom_evm.potfile", help="Potfile path")
+    run.add_argument("--hashcat-bin", default="hashcat", help="Hashcat binary")
+    run.add_argument("-w", "--workload", type=int, default=3, choices=[1, 2, 3, 4], help="Hashcat workload")
+    run.add_argument("-d", "--backend-devices", default="1", help="Hashcat GPU device ID (e.g. 1)")
+    run.add_argument("--gpu-workers", type=int, default=4, help="Concurrent Hashcat GPU processes (default: 4)")
+    run.add_argument("--allow-bare-hex", action="store_true", help="Accept 40-char hex without 0x")
+    run.add_argument("--dedup-mode", choices=["bloom", "none"], default="bloom", help="Dedup mode")
+    run.add_argument("--bloom-mb", type=int, default=256, help="Bloom MB")
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "run":
+        return run_rtx_multi_worker_pipeline(args)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

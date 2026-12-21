@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""
+ill_bloom_btc_gpu.py — SOTA Hybrid GPU/CPU Bitcoin Address Lookup Pipeline
+==========================================================================
+
+Designed for `btc.json` (`ill-bloom.address-lookup.v1`, 600,000 PBKDF2-HMAC-SHA256 iterations):
+  1. Bitcoin-Aware Normalization:
+     - Preserves exact case for Base58Check addresses (`1...` and `3...`).
+     - Normalizes SegWit/Taproot Bech32/Bech32m addresses (`bc1...` / `BC1...`) to lowercase.
+     - Automatically rescues dirty lines (e.g. `##1PT34TgPWj3cmkCGd5EjQ5KZ8u4A8gcdJS`).
+  2. Zero-Allocation mmap Bloom Filter (deduplicates 57M+ addresses in a flat 256 MB RAM budget).
+  3. Hashcat (-m 10900) GPU Orchestration + Potfile Recovery (`--show`).
+  4. Automatic Single-Salt Fallback to ACID-Checkpointed (`os.fsync`) Multi-Core Engine:
+     If Hashcat v7.x aborts with "cannot crack multiple hashes with the same salt",
+     automatically pivots to out-of-core multi-threaded CPU execution with instant resume.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import bz2
+import csv
+import gzip
+import hashlib
+import json
+import lzma
+import mmap
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from multiprocessing import Pool, cpu_count
+from pathlib import Path
+from typing import Dict, Iterable, Iterator, List, Optional, Set, TextIO, Tuple
+
+# Base58 alphabet (excludes 0, O, I, l) & Bech32 charset
+BASE58_CHARS = frozenset("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+BECH32_CHARS = frozenset("qpzry9x8gf2tvdw0s3jn54khce6mua7l")
+
+# Regexes to rescue addresses embedded inside dirty lines (e.g., "##1PT34...", CSVs, logs)
+BTC_BASE58_EXTRACT_RE = re.compile(
+    r"(?<![1-9A-HJ-NP-Za-km-z])([13][1-9A-HJ-NP-Za-km-z]{24,34})(?![1-9A-HJ-NP-Za-km-z])"
+)
+BTC_BECH32_EXTRACT_RE = re.compile(
+    r"(?<![0-9a-zA-Z])((?:bc1|BC1)[02-9ac-hj-np-zAC-HJ-NP-Z]{11,71})(?![0-9a-zA-Z])"
+)
+
+
+# =====================================================================
+# 1. Zero-Heap Memory-Mapped Bloom Filter (Out-of-Core Deduplication)
+# =====================================================================
+class MmapBloomFilter:
+    """
+    Fixed-memory Bloom filter backed by an anonymous OS mmap buffer.
+    Deduplicates 57M+ Bitcoin addresses in a flat 256 MB RAM budget without pagefile thrashing.
+    """
+
+    def __init__(self, size_mb: int = 256, num_hashes: int = 6) -> None:
+        self.size_bytes = max(1, size_mb) * 1024 * 1024
+        self.num_bits = self.size_bytes * 8
+        self.num_hashes = num_hashes
+        self._buf = mmap.mmap(-1, self.size_bytes)
+
+    def check_and_add(self, item_str: str) -> bool:
+        digest = hashlib.blake2b(item_str.encode("utf-8"), digest_size=16).digest()
+        h1, h2 = struct.unpack("<QQ", digest)
+        num_bits = self.num_bits
+        buf = self._buf
+        already_present = True
+
+        for i in range(self.num_hashes):
+            bit_idx = (h1 + i * h2) % num_bits
+            byte_idx = bit_idx >> 3
+            mask = 1 << (bit_idx & 7)
+            current = buf[byte_idx]
+            if not (current & mask):
+                already_present = False
+                buf[byte_idx] = current | mask
+
+        return already_present
+
+    def close(self) -> None:
+        self._buf.close()
+
+
+# =====================================================================
+# 2. Stream Opening & Bitcoin-Aware Normalization
+# =====================================================================
+def open_text_stream(path: Path) -> TextIO:
+    """Open plain or compressed (.gz, .bz2, .xz, .lzma) text files, or stdin ('-')."""
+    if str(path) == "-":
+        return sys.stdin
+    suffix = path.suffix.lower()
+    if suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    if suffix == ".bz2":
+        return bz2.open(path, "rt", encoding="utf-8", errors="replace")
+    if suffix in (".xz", ".lzma"):
+        return lzma.open(path, "rt", encoding="utf-8", errors="replace")
+    return open(path, "rt", encoding="utf-8", errors="replace")
+
+
+def normalize_btc_address(
+    raw: str,
+    extract_dirty: bool = True,
+    raw_passthrough: bool = False,
+) -> Optional[str]:
+    """
+    Normalize a Bitcoin candidate address:
+      - Base58Check (`1...`, `3...`, length 25-35): preserve EXACT case.
+      - Bech32/Bech32m (`bc1...`, `BC1...`, length 14-74): convert to lowercase.
+      - Rescues prefixed addresses like `##1PT34TgPWj3cmkCGd5EjQ5KZ8u4A8gcdJS`.
+    """
+    s = raw.strip()
+    if not s:
+        return None
+
+    # Strip leading comment/quote markers commonly found in dumps (e.g. "##1PT34...")
+    if s[0] in "#\"',; \t":
+        s = s.lstrip("#\"',; \t").rstrip("\"',; \t")
+        if not s:
+            return None
+
+    n = len(s)
+    first = s[0]
+
+    # 1. Fast-path Base58Check (P2PKH '1...' or P2SH '3...') — STRICTLY CASE-SENSITIVE
+    if (first == "1" or first == "3") and 25 <= n <= 35:
+        if all(c in BASE58_CHARS for c in s):
+            return s
+
+    # 2. Fast-path SegWit / Taproot Bech32 ('bc1...' or 'BC1...') — LOWERCASE
+    if n >= 14 and n <= 74 and s[:3].lower() == "bc1":
+        lower_s = s.lower()
+        if all(c in BECH32_CHARS for c in lower_s[3:]):
+            return lower_s
+
+    # 3. Dirty-line substring extraction (CSV columns, balances, log lines)
+    if extract_dirty:
+        m58 = BTC_BASE58_EXTRACT_RE.search(s)
+        if m58:
+            return m58.group(1)
+        mb32 = BTC_BECH32_EXTRACT_RE.search(s)
+        if mb32:
+            return mb32.group(1).lower()
+
+    if raw_passthrough:
+        return s
+
+    return None
+
+
+# =====================================================================
+# 3. Specification Loading & Hashcat 10900 Formatting
+# =====================================================================
+def load_btc_spec(spec_path: Path) -> Tuple[int, str, List[str]]:
+    """
+    Load and validate `ill-bloom.address-lookup.v1` JSON specification (`btc.json`).
+    Returns (iterations, salt_str, list_of_lowercase_hex_digests).
+    """
+    with open(spec_path, "rt", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    schema = data.get("schemaVersion")
+    if schema and schema != "ill-bloom.address-lookup.v1":
+        raise ValueError(f"Unsupported schemaVersion: {schema!r}")
+
+    kdf = data.get("kdf", {})
+    iterations = int(kdf.get("iterations", 600_000))
+    salt = str(kdf.get("salt", "ill-bloom-address-lookup-v1"))
+
+    entries = data.get("entries", [])
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Specification contains no target entries.")
+
+    clean_entries: List[str] = []
+    for idx, hex_digest in enumerate(entries):
+        d = str(hex_digest).strip().lower()
+        if len(d) != 64:
+            raise ValueError(f"Entry #{idx} invalid hex length ({len(d)} != 64)")
+        bytes.fromhex(d)
+        clean_entries.append(d)
+
+    return iterations, salt, clean_entries
+
+
+def encode_hashcat_10900_line(iterations: int, salt: str, digest_hex: str) -> str:
+    """Format a target into Hashcat mode 10900 syntax: sha256:iter:salt_b64:hash_b64"""
+    salt_b64 = base64.b64encode(salt.encode("utf-8")).decode("ascii")
+    digest_b64 = base64.b64encode(bytes.fromhex(digest_hex)).decode("ascii")
+    return f"sha256:{iterations}:{salt_b64}:{digest_b64}"
+
+
+def export_hashcat_targets(spec_path: Path, out_path: Path) -> Tuple[int, str, int]:
+    """Convert `btc.json` into a deduplicated Hashcat `-m 10900` hash file."""
+    iterations, salt, entries = load_btc_spec(spec_path)
+    seen: Set[str] = set()
+    unique_lines: List[str] = []
+
+    for d in entries:
+        if d not in seen:
+            seen.add(d)
+            unique_lines.append(encode_hashcat_10900_line(iterations, salt, d))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "wt", encoding="utf-8", newline="\n") as fh:
+        for line in unique_lines:
+            fh.write(line + "\n")
+
+    return iterations, salt, len(unique_lines)
+
+
+# =====================================================================
+# 4. Out-of-Core Streaming Normalization & Deduplication
+# =====================================================================
+def stream_normalized_addresses(
+    inputs: List[Path],
+    out_stream: TextIO,
+    extract_dirty: bool = True,
+    raw_passthrough: bool = False,
+    dedup_mode: str = "bloom",
+    bloom_mb: int = 256,
+) -> Tuple[int, int, int, int]:
+    """
+    Stream, normalize, and deduplicate Bitcoin addresses in fixed RAM.
+    Returns (total_lines, valid_emitted, skipped_invalid, duplicates_dropped).
+    """
+    bloom: Optional[MmapBloomFilter] = None
+    compact_seen: Optional[Set[int]] = None
+
+    if dedup_mode == "bloom":
+        bloom = MmapBloomFilter(size_mb=bloom_mb, num_hashes=6)
+    elif dedup_mode == "compact":
+        compact_seen = set()
+
+    total = 0
+    emitted = 0
+    skipped = 0
+    duplicates = 0
+    t_start = time.perf_counter()
+
+    try:
+        for src in inputs:
+            with open_text_stream(src) as fh:
+                for line in fh:
+                    total += 1
+                    norm = normalize_btc_address(
+                        line,
+                        extract_dirty=extract_dirty,
+                        raw_passthrough=raw_passthrough,
+                    )
+                    if norm is None:
+                        skipped += 1
+                    else:
+                        is_dup = False
+                        if bloom is not None:
+                            is_dup = bloom.check_and_add(norm)
+                        elif compact_seen is not None:
+                            h64 = int.from_bytes(
+                                hashlib.blake2b(norm.encode("utf-8"), digest_size=8).digest(),
+                                "little",
+                            )
+                            if h64 in compact_seen:
+                                is_dup = True
+                            else:
+                                compact_seen.add(h64)
+
+                        if is_dup:
+                            duplicates += 1
+                        else:
+                            out_stream.write(norm + "\n")
+                            emitted += 1
+
+                    if total % 500_000 == 0:
+                        elapsed = max(0.001, time.perf_counter() - t_start)
+                        rate = total / elapsed
+                        print(
+                            f"  [STREAM] read={total:,} | emitted={emitted:,} | "
+                            f"dups={duplicates:,} | invalid={skipped:,} ({rate:,.0f} lines/s)",
+                            end="\r",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+        if total >= 500_000:
+            print("", file=sys.stderr, flush=True)
+    finally:
+        if bloom is not None:
+            bloom.close()
+
+    out_stream.flush()
+    return total, emitted, skipped, duplicates
+
+
+# =====================================================================
+# 5. ACID-Checkpointed Multi-Core CPU Engine (Fallback & Direct Mode)
+# =====================================================================
+_WORKER_SALT: bytes = b""
+_WORKER_ITERS: int = 600_000
+
+
+def _init_cpu_worker(salt_bytes: bytes, iterations: int) -> None:
+    global _WORKER_SALT, _WORKER_ITERS
+    _WORKER_SALT = salt_bytes
+    _WORKER_ITERS = iterations
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def _cpu_hash_candidate(address: str) -> Tuple[str, str]:
+    derived = hashlib.pbkdf2_hmac(
+        "sha256",
+        address.encode("utf-8"),
+        _WORKER_SALT,
+        _WORKER_ITERS,
+        dklen=32,
+    ).hex()
+    return address, derived
+
+
+def _candidate_disk_streamer(wordlist_path: Path, completed_hashes: Set[int]) -> Iterator[str]:
+    """Streams normalized addresses from disk, skipping already-checkpointed entries."""
+    with open(wordlist_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            addr = line.strip()
+            if not addr:
+                continue
+            if completed_hashes:
+                h64 = int.from_bytes(
+                    hashlib.blake2b(addr.encode("utf-8"), digest_size=8).digest(),
+                    "little",
+                )
+                if h64 in completed_hashes:
+                    continue
+            yield addr
+
+
+def run_acid_cpu_engine(
+    spec_path: Path,
+    clean_wordlist: Path,
+    hc_outfile: Path,
+    checkpoint_path: Path,
+    threads: Optional[int] = None,
+    checkpoint_batch: int = 500,
+) -> int:
+    """
+    Out-of-core, ACID-checkpointed multi-core PBKDF2-HMAC-SHA256 verification engine.
+    Computes PBKDF2 once per candidate and checks all 2,114+ target digests in O(1) time.
+    """
+    iterations, salt, entries = load_btc_spec(spec_path)
+    target_set: Set[str] = set(entries)
+    salt_bytes = salt.encode("utf-8")
+    salt_b64 = base64.b64encode(salt_bytes).decode("ascii")
+
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    if not checkpoint_path.exists():
+        checkpoint_path.touch()
+
+    completed_hashes: Set[int] = set()
+    completed_count = 0
+    with open(checkpoint_path, "rt", encoding="utf-8", errors="replace") as ck_in:
+        for line in ck_in:
+            clean = line.strip()
+            if clean:
+                completed_count += 1
+                h64 = int.from_bytes(
+                    hashlib.blake2b(clean.encode("utf-8"), digest_size=8).digest(),
+                    "little",
+                )
+                completed_hashes.add(h64)
+
+    workers = threads or cpu_count() or 4
+    print(
+        f"[INFO] Starting ACID Multi-Core Engine ({workers} threads, iters={iterations:,}, "
+        f"targets={len(target_set):,}, skipping={completed_count:,} checkpointed)..."
+    )
+
+    hc_outfile.parent.mkdir(parents=True, exist_ok=True)
+    out_fh = open(hc_outfile, "at", encoding="utf-8", newline="\n")
+    ck_fh = open(checkpoint_path, "at", encoding="utf-8", newline="\n")
+
+    buffer: List[str] = []
+    session_hashed = 0
+    hits_found = 0
+    t0 = time.perf_counter()
+
+    def _flush_all() -> None:
+        if buffer:
+            ck_fh.write("\n".join(buffer) + "\n")
+            ck_fh.flush()
+            os.fsync(ck_fh.fileno())
+            buffer.clear()
+        out_fh.flush()
+        os.fsync(out_fh.fileno())
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_signal(sig: int, frame: object) -> None:
+        print(
+            "\n[WARN] Interrupt received! Flushing ACID checkpoint buffers to disk...",
+            file=sys.stderr,
+            flush=True,
+        )
+        _flush_all()
+        sys.exit(130)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    try:
+        stream = _candidate_disk_streamer(clean_wordlist, completed_hashes)
+        with Pool(
+            processes=workers,
+            initializer=_init_cpu_worker,
+            initargs=(salt_bytes, iterations),
+        ) as pool:
+            for addr, derived_hex in pool.imap_unordered(_cpu_hash_candidate, stream, chunksize=5):
+                session_hashed += 1
+                buffer.append(addr)
+
+                if derived_hex in target_set:
+                    hits_found += 1
+                    hash_b64 = base64.b64encode(bytes.fromhex(derived_hex)).decode("ascii")
+                    out_fh.write(f"sha256:{iterations}:{salt_b64}:{hash_b64}:{addr}\n")
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+                    print(f"\n[HIT DETECTED] {addr} -> {derived_hex}", flush=True)
+
+                if len(buffer) >= checkpoint_batch:
+                    _flush_all()
+                    elapsed = max(0.001, time.perf_counter() - t0)
+                    rate = session_hashed / elapsed
+                    print(
+                        f"  [CPU-ACID] session_hashed={session_hashed:,} | "
+                        f"total_done={completed_count + session_hashed:,} | "
+                        f"speed={rate:,.1f} H/s | hits={hits_found}",
+                        end="\r",
+                        flush=True,
+                    )
+        _flush_all()
+        print("", flush=True)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        out_fh.close()
+        ck_fh.close()
+
+    return 0
+
+
+# =====================================================================
+# 6. Result Parsing, KDF Verification & Potfile Recovery
+# =====================================================================
+def parse_hashcat_lines(
+    lines: Iterable[str],
+    spec_path: Path,
+    csv_out: Path,
+    jsonl_out: Path,
+    verify_kdf: bool = True,
+) -> int:
+    iterations, salt, entries = load_btc_spec(spec_path)
+    digest_to_indices: Dict[str, List[int]] = {}
+    for idx, d in enumerate(entries):
+        digest_to_indices.setdefault(d, []).append(idx)
+
+    salt_bytes = salt.encode("utf-8")
+    verified_hits: List[Dict[str, object]] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+
+    if jsonl_out.exists():
+        with open(jsonl_out, "rt", encoding="utf-8", errors="replace") as existing_fh:
+            for raw in existing_fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                    d_hex = str(obj.get("digest_hex", "")).lower()
+                    addr = str(obj.get("address", ""))
+                    if d_hex and addr and (d_hex, addr) not in seen_pairs:
+                        seen_pairs.add((d_hex, addr))
+                        verified_hits.append(obj)
+                except Exception:
+                    continue
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            continue
+        parts = line.split(":", 4)
+        if len(parts) < 5 or parts[0] != "sha256":
+            continue
+
+        _, _, _, hash_b64, plaintext = parts
+        try:
+            digest_hex = base64.b64decode(hash_b64).hex().lower()
+        except Exception:
+            continue
+
+        if (digest_hex, plaintext) in seen_pairs:
+            continue
+
+        if verify_kdf:
+            computed = hashlib.pbkdf2_hmac(
+                "sha256",
+                plaintext.encode("utf-8"),
+                salt_bytes,
+                iterations,
+                dklen=32,
+            ).hex()
+            if computed != digest_hex:
+                print(
+                    f"[WARN] Match failed independent PBKDF2 verification: {plaintext}",
+                    file=sys.stderr,
+                )
+                continue
+
+        seen_pairs.add((digest_hex, plaintext))
+        indices = digest_to_indices.get(digest_hex, [-1])
+        verified_hits.append(
+            {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "address": plaintext,
+                "digest_hex": digest_hex,
+                "entry_indices": indices,
+                "iterations": iterations,
+                "salt": salt,
+                "source": "ill-bloom-btc",
+            }
+        )
+
+    csv_out.parent.mkdir(parents=True, exist_ok=True)
+    with open(csv_out, "wt", encoding="utf-8", newline="") as cf:
+        writer = csv.writer(cf)
+        writer.writerow(
+            [
+                "timestamp_utc",
+                "address",
+                "digest_hex",
+                "entry_indices",
+                "iterations",
+                "salt",
+                "source",
+            ]
+        )
+        for h in verified_hits:
+            writer.writerow(
+                [
+                    h["timestamp_utc"],
+                    h["address"],
+                    h["digest_hex"],
+                    json.dumps(h["entry_indices"]),
+                    h["iterations"],
+                    h["salt"],
+                    h["source"],
+                ]
+            )
+        cf.flush()
+        os.fsync(cf.fileno())
+
+    jsonl_out.parent.mkdir(parents=True, exist_ok=True)
+    with open(jsonl_out, "wt", encoding="utf-8") as jf:
+        for h in verified_hits:
+            jf.write(json.dumps(h) + "\n")
+        jf.flush()
+        os.fsync(jf.fileno())
+
+    return len(verified_hits)
+
+
+def parse_hashcat_outfile(
+    hc_outfile: Path,
+    spec_path: Path,
+    csv_out: Path,
+    jsonl_out: Path,
+    verify_kdf: bool = True,
+    potfile_path: Optional[Path] = None,
+) -> int:
+    collected_lines: List[str] = []
+    if hc_outfile.exists():
+        with open(hc_outfile, "rt", encoding="utf-8", errors="replace") as fh:
+            collected_lines.extend(fh.readlines())
+    if potfile_path and potfile_path.exists():
+        with open(potfile_path, "rt", encoding="utf-8", errors="replace") as pf:
+            collected_lines.extend(pf.readlines())
+    return parse_hashcat_lines(collected_lines, spec_path, csv_out, jsonl_out, verify_kdf=verify_kdf)
+
+
+# =====================================================================
+# 7. End-to-End Orchestrator (GPU + Auto Single-Salt Fallback)
+# =====================================================================
+def run_pipeline(args: argparse.Namespace) -> int:
+    spec_path = Path(args.targets)
+    hc_targets = Path(args.hc_targets)
+    hc_outfile = Path(args.hc_outfile)
+    hc_potfile = Path(args.potfile)
+    checkpoint_path = Path(args.checkpoint)
+
+    t0 = time.perf_counter()
+    iterations, salt, unique_cnt = export_hashcat_targets(spec_path, hc_targets)
+    print(
+        f"[INFO] Exported {unique_cnt:,} unique Bitcoin PBKDF2-HMAC-SHA256 targets "
+        f"(iters={iterations:,}, salt={salt!r}) -> {hc_targets}"
+    )
+
+    clean_wordlist = Path(args.clean_wordlist)
+    input_paths = [Path(p) for p in args.inputs]
+
+    if args.reuse_wordlist and clean_wordlist.exists() and clean_wordlist.stat().st_size > 0:
+        print(f"[INFO] Reusing existing normalized wordlist: {clean_wordlist}")
+    else:
+        print(
+            f"[INFO] Streaming & normalizing Bitcoin addresses from {len(input_paths)} input(s) "
+            f"(dedup={args.dedup_mode}, bloom_mb={args.bloom_mb}) -> {clean_wordlist}"
+        )
+        with open(clean_wordlist, "wt", encoding="utf-8", newline="\n") as wl_fh:
+            total, emitted, skipped, duplicates = stream_normalized_addresses(
+                input_paths,
+                wl_fh,
+                extract_dirty=not args.strict_lines,
+                raw_passthrough=args.raw_passthrough,
+                dedup_mode=args.dedup_mode,
+                bloom_mb=args.bloom_mb,
+            )
+        print(
+            f"[INFO] Normalized {emitted:,} unique Bitcoin addresses "
+            f"(read {total:,}, dups {duplicates:,}, skipped {skipped:,}) in {time.perf_counter() - t0:.2f}s"
+        )
+        if emitted == 0:
+            print("[WARN] No valid Bitcoin addresses found to check. Exiting.")
+            return 0
+
+    engine = args.engine
+    hashcat_bin = shutil.which(args.hashcat_bin) if engine in ("auto", "hashcat") else None
+
+    if engine == "hashcat" and not hashcat_bin:
+        print(
+            f"[ERROR] '{args.hashcat_bin}' not found in PATH. "
+            "Use `--hashcat-bin hashcat.exe` or `--engine cpu`.",
+            file=sys.stderr,
+        )
+        return 2
+
+    use_cpu_fallback = engine == "cpu" or (engine == "auto" and not hashcat_bin)
+
+    if not use_cpu_fallback and hashcat_bin:
+        cmd: List[str] = [
+            hashcat_bin,
+            "-m", "10900",
+            "-a", "0",
+            "-w", str(args.workload),
+            "--session", args.session,
+            "--potfile-path", str(hc_potfile),
+            "--outfile", str(hc_outfile),
+            "--outfile-format", "1,2",
+            "--status",
+            "--status-timer", str(args.status_timer),
+        ]
+        if args.backend_devices:
+            cmd.extend(["-d", args.backend_devices])
+        if args.force:
+            cmd.append("--force")
+        if args.extra_args:
+            cmd.extend(args.extra_args)
+
+        cmd.extend([str(hc_targets), str(clean_wordlist)])
+        print(f"[INFO] Launching Hashcat GPU engine:\n  {' '.join(cmd)}\n")
+
+        single_salt_blocked = False
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if "cannot crack multiple hashes with the same salt" in line:
+                single_salt_blocked = True
+
+        proc.wait()
+
+        if single_salt_blocked:
+            if engine == "auto":
+                print(
+                    "\n[WARN] Hashcat v7.x rejected multi-hash single-salt mode (-m 10900).\n"
+                    "[INFO] Automatically pivoting to ACID-Checkpointed Multi-Core Engine...",
+                    file=sys.stderr,
+                )
+                use_cpu_fallback = True
+            else:
+                print(
+                    "\n[ERROR] Hashcat rejected multiple hashes with the same salt in -m 10900.\n"
+                    "Re-run with `--engine auto` or `--engine cpu`.",
+                    file=sys.stderr,
+                )
+                return 3
+        elif proc.returncode not in (0, 1):
+            print(f"[ERROR] Hashcat exited with status code {proc.returncode}", file=sys.stderr)
+            return proc.returncode
+        else:
+            show_cmd = [
+                hashcat_bin,
+                "-m", "10900",
+                "--potfile-path", str(hc_potfile),
+                "--show",
+                "--outfile-format", "1,2",
+                str(hc_targets),
+            ]
+            show_proc = subprocess.run(show_cmd, capture_output=True, text=True, errors="replace")
+            if show_proc.returncode == 0 and show_proc.stdout.strip():
+                with open(hc_outfile, "at", encoding="utf-8", newline="\n") as af:
+                    af.write(show_proc.stdout)
+
+    if use_cpu_fallback:
+        rc = run_acid_cpu_engine(
+            spec_path=spec_path,
+            clean_wordlist=clean_wordlist,
+            hc_outfile=hc_outfile,
+            checkpoint_path=checkpoint_path,
+            threads=args.threads,
+            checkpoint_batch=args.checkpoint_batch,
+        )
+        if rc != 0:
+            return rc
+
+    hits = parse_hashcat_outfile(
+        hc_outfile,
+        spec_path,
+        Path(args.csv_out),
+        Path(args.jsonl_out),
+        verify_kdf=True,
+        potfile_path=hc_potfile,
+    )
+    print(
+        f"[INFO] Pipeline complete in {time.perf_counter() - t0:.2f}s. "
+        f"Verified hits: {hits} -> {args.csv_out}, {args.jsonl_out}"
+    )
+    return 0
+
+
+# =====================================================================
+# 8. CLI Parser
+# =====================================================================
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="SOTA Hybrid GPU/CPU Bitcoin Address Lookup Pipeline (btc.json / -m 10900)"
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # 1. export-targets
+    exp = sub.add_parser("export-targets", help="Convert btc.json to Hashcat -m 10900 format")
+    exp.add_argument("--targets", default="btc.json", help="Path to btc.json")
+    exp.add_argument("--out", default="targets.hc", help="Output Hashcat target file")
+
+    # 2. normalize
+    norm = sub.add_parser("normalize", help="Stream, rescue & normalize candidate Bitcoin addresses")
+    norm.add_argument("inputs", nargs="+", help="Input files (.txt, .gz, .bz2, .xz, or '-')")
+    norm.add_argument("--out", default="-", help="Output file or '-' for stdout")
+    norm.add_argument("--strict-lines", action="store_true", help="Disable dirty-line substring recovery")
+    norm.add_argument("--raw-passthrough", action="store_true", help="Keep non-standard strings after trimming")
+    norm.add_argument(
+        "--dedup-mode",
+        choices=["bloom", "compact", "none"],
+        default="bloom",
+        help="Deduplication strategy: 'bloom' (fixed RAM mmap), 'compact' (64-bit hash set), or 'none'",
+    )
+    norm.add_argument("--bloom-mb", type=int, default=256, help="RAM budget in MB for Bloom filter (default: 256)")
+
+    # 3. parse-results
+    prs = sub.add_parser("parse-results", help="Convert Hashcat outfile/potfile to CSV/JSONL hits")
+    prs.add_argument("--targets", default="btc.json", help="Path to btc.json")
+    prs.add_argument("--hc-outfile", required=True, help="Hashcat --outfile (format 1,2)")
+    prs.add_argument("--potfile", default=None, help="Optional Hashcat potfile to merge")
+    prs.add_argument("--csv-out", default="confirmed_btc_hits.csv", help="Output CSV path")
+    prs.add_argument("--jsonl-out", default="confirmed_btc_hits.jsonl", help="Output JSONL path")
+
+    # 4. run
+    run = sub.add_parser("run", help="End-to-end: export, normalize, run GPU/CPU engine, verify hits")
+    run.add_argument("inputs", nargs="+", help="Candidate wallet files (e.g. candidate_addresses.txt)")
+    run.add_argument("--targets", default="btc.json", help="Path to btc.json")
+    run.add_argument("--hc-targets", default="targets.hc", help="Intermediate Hashcat targets")
+    run.add_argument("--clean-wordlist", default="btc_wallets_normalized.txt", help="Normalized wordlist path")
+    run.add_argument("--reuse-wordlist", action="store_true", help="Skip normalization if clean wordlist exists")
+    run.add_argument("--hc-outfile", default="btc_hashcat_hits.txt", help="Raw matches outfile")
+    run.add_argument("--potfile", default="ill_bloom_btc.potfile", help="Hashcat potfile path")
+    run.add_argument("--checkpoint", default="checkpoint.log", help="ACID checkpoint log (compatible with existing log)")
+    run.add_argument("--checkpoint-batch", type=int, default=500, help="Addresses per fsync checkpoint batch")
+    run.add_argument("--csv-out", default="confirmed_btc_hits.csv", help="Output CSV path")
+    run.add_argument("--jsonl-out", default="confirmed_btc_hits.jsonl", help="Output JSONL path")
+    run.add_argument(
+        "--engine",
+        choices=["auto", "hashcat", "cpu"],
+        default="auto",
+        help="Execution engine: 'auto' (Hashcat GPU with automatic ACID CPU fallback), 'hashcat', or 'cpu'",
+    )
+    run.add_argument("--threads", type=int, default=None, help="Worker thread count for CPU engine")
+    run.add_argument("--hashcat-bin", default="hashcat.exe", help="Hashcat binary name or path")
+    run.add_argument("-w", "--workload", type=int, default=2, choices=[1, 2, 3, 4], help="Hashcat workload (default: 2)")
+    run.add_argument("-d", "--backend-devices", default=None, help="Comma-separated Hashcat device IDs")
+    run.add_argument("--session", default="ill_bloom_btc", help="Hashcat session name")
+    run.add_argument("--status-timer", type=int, default=10, help="Status update interval (seconds)")
+    run.add_argument("--strict-lines", action="store_true", help="Disable dirty-line substring recovery")
+    run.add_argument("--raw-passthrough", action="store_true", help="Keep non-standard strings after trimming")
+    run.add_argument(
+        "--dedup-mode",
+        choices=["bloom", "compact", "none"],
+        default="bloom",
+        help="Deduplication strategy (default: bloom)",
+    )
+    run.add_argument("--bloom-mb", type=int, default=256, help="Bloom filter size in MB (default: 256)")
+    run.add_argument("--force", action="store_true", help="Pass --force to Hashcat")
+    run.add_argument("extra_args", nargs=argparse.REMAINDER, help="Extra args passed after '--' to Hashcat")
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.command == "export-targets":
+        iters, salt, count = export_hashcat_targets(Path(args.targets), Path(args.out))
+        print(f"[INFO] Exported {count:,} unique -m 10900 targets (iters={iters:,}, salt={salt!r}) -> {args.out}")
+        return 0
+
+    if args.command == "normalize":
+        inputs = [Path(p) for p in args.inputs]
+        if args.out == "-":
+            total, emitted, skipped, dups = stream_normalized_addresses(
+                inputs,
+                sys.stdout,
+                extract_dirty=not args.strict_lines,
+                raw_passthrough=args.raw_passthrough,
+                dedup_mode=args.dedup_mode,
+                bloom_mb=args.bloom_mb,
+            )
+        else:
+            with open(args.out, "wt", encoding="utf-8", newline="\n") as fh:
+                total, emitted, skipped, dups = stream_normalized_addresses(
+                    inputs,
+                    fh,
+                    extract_dirty=not args.strict_lines,
+                    raw_passthrough=args.raw_passthrough,
+                    dedup_mode=args.dedup_mode,
+                    bloom_mb=args.bloom_mb,
+                )
+        print(
+            f"[INFO] Normalized {emitted:,} addresses (read {total:,}, dups {dups:,}, skipped {skipped:,})",
+            file=sys.stderr,
+        )
+        return 0
+
+    if args.command == "parse-results":
+        potfile = Path(args.potfile) if args.potfile else None
+        hits = parse_hashcat_outfile(
+            Path(args.hc_outfile),
+            Path(args.targets),
+            Path(args.csv_out),
+            Path(args.jsonl_out),
+            verify_kdf=True,
+            potfile_path=potfile,
+        )
+        print(f"[INFO] Parsed and verified {hits} hit(s) -> {args.csv_out}, {args.jsonl_out}")
+        return 0
+
+    if args.command == "run":
+        if args.extra_args and args.extra_args[0] == "--":
+            args.extra_args = args.extra_args[1:]
+        return run_pipeline(args)
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
